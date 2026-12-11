@@ -70,3 +70,65 @@ class TimeEmbedding(nn.Module):
         if embedding.shape[1] < self.width: embedding = F.pad(embedding, (0, self.width - embedding.shape[1])) # incase width was odd leading to floor from width // 2 
         return self.projection(embedding)
 
+class UnetComponent(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, condition_width: int) -> None:
+        super().__init__()
+        self.norm1 = nn.GroupNorm(batch_cnt(in_channels), in_channels)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+        self.condition = nn.Linear(condition_width, out_channels * 2)
+        self.norm2 = nn.GroupNorm(batch_cnt(out_channels), out_channels)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
+        self.skip = (nn.Identity() if in_channels == out_channels else nn.Conv2d(in_channels, out_channels, kernel_size=1))
+
+    def forward(self, inputs: Tensor, condition: Tensor) -> Tensor:
+        hidden = self.conv1(F.silu(self.norm1(inputs)))
+        scale, shift = self.condition(F.silu(condition)).chunk(2, dim=1)
+        hidden = self.norm2(hidden) * (1 + scale[:, :, None, None]) + shift[:, :, None, None]
+        hidden = self.conv2(F.silu(hidden))
+        return (hidden + self.skip(inputs)) / math.sqrt(2.0)
+
+class CaptionUNet(nn.Module):
+    def __init__(self, vocabulary_size: int, base_channels: int, text_width: int) -> None:
+        super().__init__()
+        condition_width = base_channels * 4
+        self.text_embedding = nn.Embedding(vocabulary_size, text_width, padding_idx=0)
+        self.text_projection = nn.Sequential(
+            nn.Linear(text_width, condition_width),
+            nn.SiLU(),
+            nn.Linear(condition_width, condition_width)
+        )
+        self.time_embedding = TimeEmbedding(base_channels)
+        self.input = nn.Conv2d(3, base_channels, kernel_size=3, padding=1)
+        self.down1 = UnetComponent(base_channels, base_channels, condition_width)
+        self.reduce1 = nn.Conv2d(base_channels, base_channels * 2, kernel_size=4, stride=2, padding=1)
+        self.down2 = UnetComponent(base_channels * 2, base_channels * 2, condition_width)
+        self.reduce2 = nn.Conv2d(base_channels * 2, base_channels * 4, kernel_size=4, stride=2, padding=1)
+        self.middle = UnetComponent(base_channels * 4, base_channels * 4, condition_width)
+        self.up2 = UnetComponent(base_channels * 6, base_channels * 2, condition_width)
+        self.up1 = UnetComponent(base_channels * 3, base_channels, condition_width)
+        self.output_norm = nn.GroupNorm(batch_cnt(base_channels), base_channels)
+        self.output = nn.Conv2d(base_channels, 3, kernel_size=3, padding=1)
+
+    def forward(self, noisy_images: Tensor, timesteps: Tensor, token_ids: Tensor, token_mask: Tensor) -> Tensor:
+        text = self.text_embedding(token_ids)
+        weights = token_mask.unsqueeze(-1).to(text.dtype)
+        text = (text * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1)
+        condition = self.time_embedding(timesteps) + self.text_projection(text)
+
+        # Downsample Unet
+        # (batch,3,64,64) -> (batch,64,64,64)  
+        first = self.down1(self.input(noisy_images), condition)
+        # .. -> (batch,128,32,32)  
+        second = self.down2(self.reduce1(first), condition)
+        # .. -> (batch,256,16,16)
+        middle = self.middle(self.reduce2(second), condition)
+
+        # Upsample Unet
+        hidden = F.interpolate(middle, size=second.shape[-2:], mode="nearest")
+        # Residuals added at every upsample
+        hidden = self.up2(torch.cat((hidden, second), dim=1), condition)
+        hidden = F.interpolate(hidden, size=first.shape[-2:], mode="nearest")
+        hidden = self.up1(torch.cat((hidden, first), dim=1), condition)
+        return self.output(F.silu(self.output_norm(hidden)))
+
+
