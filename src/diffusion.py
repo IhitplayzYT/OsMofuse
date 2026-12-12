@@ -132,3 +132,96 @@ class CaptionUNet(nn.Module):
         return self.output(F.silu(self.output_norm(hidden)))
 
 
+class DiffusionModel:
+
+    def __init__(self,data_dir: str | Path,*,image_size: int = 64,batch: int = 8,lr: float = 1e-4,timesteps: int = 1000,device: str | torch.device | None = None,base_channels: int = 64,max_caption_length: int = 64,n_workers: int = 0,seed: int | None = None) -> None:
+        if batch < 1 or timesteps < 2 or base_channels < 8: raise ValueError("batch > 0, timesteps >= 2, and base_channels >= 8")
+        if lr <= 0: raise ValueError("lr > 0")
+        if seed is not None:
+            torch.manual_seed(seed)
+            if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
+        self.dataset = ImageCaptionDataset(data_dir, image_size, max_caption_length=max_caption_length)
+        self.vocab = self.dataset.vocabulary
+        self.image_size = image_size
+        self.batch = batch
+        self.timesteps = timesteps
+        self.max_caption_length = max_caption_length
+        self.n_workers = n_workers
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.model = CaptionUNet(len(self.vocab), base_channels, base_channels * 2).to(self.device)
+        self.optim = torch.optim.AdamW(self.model.parameters(), lr=lr)
+        self.betas = torch.linspace(1e-4, 0.02, timesteps, device=self.device)
+        self.alphas = 1.0 - self.betas
+        self.alpha_bars = torch.cumprod(self.alphas, dim=0)
+        self.lr = lr
+        self.base_channels = base_channels
+
+    def train(self, epochs: int) -> list[float]:
+        if epochs < 1: raise ValueError("epochs >= 1")
+        loader = DataLoader(self.dataset,batch_size=self.batch,shuffle=True,num_workers=self.n_workers,pin_memory=self.device.type == "cuda")
+        self.model.train()
+        epoch_loss: list[float] = []
+        for _ in range(epochs):
+            weighted_loss,n = 0.0,0
+            for imgs, token_ids, token_mask in loader:
+                img = imgs.to(self.device, non_blocking=True)
+                tok_ids = token_ids.to(self.device, non_blocking=True)
+                tok_mask = token_mask.to(self.device, non_blocking=True)
+                batch = img.shape[0]
+                steps = torch.randint(0, self.timesteps, (batch,), device=self.device)
+                noise = torch.randn_like(img)
+                alpha_bar = self.alpha_bars[steps, None, None, None] # unsqueeze 3 times for broadcasting
+                # Noising eqn
+                # x_t = x * sqrt(a_bar[t]) + sqrt(1 - a_bar[t]) * noise
+                img_t = alpha_bar.sqrt() * img + (1 - alpha_bar).sqrt() * noise
+                pred = self.model(img_t, steps, tok_ids, tok_mask)
+                loss = F.mse_loss(pred, noise) # Reverse process loss is proved to be MSE
+                self.optim.zero_grad(set_to_none=True)
+                loss.backward()
+                self.optim.step()
+                weighted_loss += loss.detach().item() * batch
+                n += batch
+            epoch_loss.append(weighted_loss / n) # loss = sum(bi * li)/ sum(bi)
+        return epoch_loss
+
+    @torch.no_grad()
+    def sample(self, captions) -> Tensor:
+        if not captions: raise ValueError("Atleast 1 caption required")
+        if isinstance(captions, str): captions = [captions]
+        token_ids = torch.zeros((len(captions), self.max_caption_length), dtype=torch.long, device=self.device)
+        for row, caption in enumerate(captions):
+            tokens = [self.vocab.get(word, self.vocab["<unk>"]) for word in tokenize(caption)[: self.max_caption_length]] or [self.vocab["<unk>"]]
+            token_ids[row, : len(tokens)] = torch.tensor(tokens, device=self.device)
+        token_mask = token_ids.ne(self.vocab["<pad>"])
+
+        training = self.model.training
+        self.model.eval()
+
+        imgs = torch.randn(len(captions), 3, self.image_size, self.image_size, device=self.device)
+        for step in reversed(range(self.timesteps)):
+            steps = torch.full((len(captions),), step, device=self.device, dtype=torch.long)
+            pred_noise = self.model(imgs, steps, token_ids, token_mask)
+            alpha = self.alphas[step]
+            alpha_bar = self.alpha_bars[step]
+            beta = self.betas[step]
+            # mean = (x_t - (beta_t/sqrt(1-alpha_bar_t)) * noise)/sqrt(alpha_t)
+            mean = (imgs - (beta / (1 - alpha_bar).sqrt()) * pred_noise) / alpha.sqrt()
+            if step > 0:
+                prev_alpha_bar = self.alpha_bars[step - 1]
+                # var = beta_t * ((1 - alpha_bar_t-1) / (1 - alpha_bar_t))
+                var = beta * ((1 - prev_alpha_bar) / (1 - alpha_bar))
+                # x_t-1 = mean + sd * noise 
+                # We add this additional noise to denosied img so that denoised image isnt a direct copy of training i.e to make it stochastic denoising
+                imgs = mean + var.sqrt() * torch.randn_like(imgs)
+            else:
+                imgs = mean
+        if training: self.model.train()
+        return imgs.clamp(-1, 1)
+
+    def save(self, path) -> None: torch.save({"model": self.model.state_dict(),"optimizer": self.optim.state_dict(),"vocabulary": self.vocab,"config": {"image_size": self.image_size,"batch": self.batch,"lr": self.lr,"timesteps": self.timesteps,"base_channels": self.base_channels,"max_caption_length": self.max_caption_length}}, Path(path))
+    
+    def load(self, path, *, load_optimizer: bool = True) -> None:
+        ckpt = torch.load(Path(path), map_location=self.device, weights_only=False)
+        if ckpt["vocabulary"] != self.vocab: raise ValueError("Checkpoint vocab not match the dataset vocab")
+        self.model.load_state_dict(ckpt["model"])
+        if load_optimizer: self.optimizer.load_state_dict(ckpt["optimizer"])
